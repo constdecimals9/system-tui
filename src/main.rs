@@ -424,7 +424,7 @@ fn du_sizes(projects: &[PathBuf], root: &str) -> DirUsage {
     }
 }
 
-/// Rows look like `12345<TAB>/Users/me/Documents/Lhava/clockwork` in KB blocks;
+/// Rows look like `12345<TAB>/Users/me/code/my-project` in KB blocks;
 /// paths are labelled relative to `root`.
 fn parse_du(s: &str, root: &str) -> DirUsage {
     let root = format!("{}/", root.trim_end_matches('/'));
