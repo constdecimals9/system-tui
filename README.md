@@ -1,14 +1,11 @@
 # system-tui
 
-> Pointing an agent at this repo? Have it follow [INSTALL.md](INSTALL.md); it installs as `system-tui`.
+> Spec: `~/context/harness/tools/system-tui/README.md`. Install, Check and Uninstall live there; [INSTALL.md](INSTALL.md) is the short version.
 
-`monitor` — ratatui system dashboard: CPU (global + per-core), RAM/swap, memory by process, disks, disk usage by project, Claude sessions (context size + what each is working on), per-process network (via `nettop`), Claude plan usage, clock. Keeps the Mac awake while it runs (`caffeinate -dimsu -w <pid>`).
+`monitor` (symlinked as `system-tui`) is a ratatui system dashboard: CPU (global + per-core), RAM/swap, memory by process, disks, disk usage by project, agent sessions (context size + what each is working on), per-process network (via `nettop`), agent plan usage and a clock. It keeps the Mac awake while it runs (`caffeinate -dimsu -w <pid>`). `q`/`esc` quits.
 
-```
-cargo install --path .   # installs `monitor` to ~/.cargo/bin
-monitor                  # q/esc to quit
-```
+Machine settings come from `~/context/machine.env`: `SESSION_LOGS_GLOB` (session logs under `$HOME`), `AI_PROCESS_KEYWORDS` (extra AI process names, shown magenta in NETWORK) and `PROJECT_ROOT` (the tree DISK BY PROJECT scans, default `code`).
 
-Sessions come from `~/.claude/projects/*/*.jsonl` (touched in the last 30 min), parsed by an embedded `python3` snippet every 15s: context tokens from the last reply's usage, the label from the first user message. AI processes (highlighted in the network table) are matched by name/exe against `AI_HINTS` in `src/main.rs`. Network rates are macOS-only. Project sizes come from `du -sk` over `~/Documents/Lhava` in a background thread (a directory counts as a project if it holds `.git`, `context/`, `docs/`, or `CLAUDE.md`; descent stops there). Cold scan ~2.5 min, refresh every 30 min.
+Sessions: every log matching `SESSION_LOGS_GLOB` touched in the last 30 min, read every 15s by the embedded `SESSION_READER_PY` (Claude Code's JSONL format). Projects: folders under `~/$PROJECT_ROOT` holding `.git`, `context`, `docs` or `AGENTS.md`, sized by `du -sk` every 30 min. Usage: `~/context/cache/usage.txt`, written by the harness statusline - one tab-separated row `epoch, 5h %, 5h reset, 7d %, 7d reset, pace`, blank fields read as missing.
 
-The CLAUDE panel (5h / 7d gauges + pace) reads `~/.claude/statusline/usage.txt`, which `~/.claude/statusline/statusline.py` (copy in `statusline/`) writes on every statusline refresh — so it only updates while a Claude Code session is open, and goes `(stale)` after 5 min. Format is one tab-separated row: `epoch, 5h %, 5h reset, 7d %, 7d reset, pace`.
+The old `statusline/` script here is superseded by `~/context/harness/tools/statusline/`.

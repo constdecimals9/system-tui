@@ -1,23 +1,40 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
 use crossterm::event::{self, Event, KeyCode, KeyEventKind};
+use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style, Stylize};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Cell, Gauge, Paragraph, Row, Table};
-use ratatui::Frame;
 use sysinfo::{Disks, Pid, ProcessesToUpdate, System};
 
-/// Substrings that mark a process as AI-ish (matched against name + exe + argv).
-const AI_HINTS: &[&str] = &[
-    "ollama", "llama", "claude", "chatgpt", "openai", "anthropic", "copilot", "cursor",
-    "lm studio", "lmstudio", "mlx", "whisper", "stable-diffusion", "comfyui", "vllm",
-    "koboldcpp", "gemini", "perplexity", "codeium", "tabnine", "huggingface", "torch",
-    "tensorflow", "onnx", "diffusion", "langchain", "aider", "gpt4", "gpt-4", "llm",
+/// Model runtimes and ML libraries; `AI_PROCESS_KEYWORDS` from the machine settings adds the agents.
+const BUILT_IN_AI_KEYWORDS: &[&str] = &[
+    "ollama",
+    "llama",
+    "lm studio",
+    "lmstudio",
+    "mlx",
+    "whisper",
+    "stable-diffusion",
+    "diffusion",
+    "comfyui",
+    "vllm",
+    "koboldcpp",
+    "huggingface",
+    "torch",
+    "tensorflow",
+    "onnx",
+    "langchain",
+    "llm",
+];
+/// Only these add their argv to the AI match, so a shell started from an AI tool's folder stays unmatched.
+const INTERPRETERS: &[&str] = &[
+    "python", "node", "bun", "deno", "uv", "ruby", "java", "electron",
 ];
 
 type NetRates = HashMap<u32, (f64, f64)>; // pid -> (bytes_in/s, bytes_out/s)
@@ -25,21 +42,31 @@ type DirUsage = Vec<(String, u64)>; // project -> bytes, biggest first
 type Sessions = Vec<Session>;
 
 struct Session {
-    age: i64, // seconds since the transcript last grew
+    age: i64, // seconds since the log last grew
     tokens: u64,
     cwd: String,
     label: String, // first thing the user asked for
+}
+
+/// The values that differ per machine, read once from `~/context/machine.env`.
+struct MachineSettings {
+    session_logs_glob: String,
+    ai_process_keywords: Vec<String>,
+    project_root: String,
 }
 
 /// Width of the bouncing-ball track, in cells.
 const TRACK: usize = 8;
 /// Milliseconds per animation frame (~2.5 fps).
 const FRAME_MS: u128 = 400;
+/// Session logs touched within this window count as live.
+const SESSION_WINDOW_SECS: u64 = 1800;
 
 /// Set once at startup: did `caffeinate` actually start?
 static AWAKE: OnceLock<bool> = OnceLock::new();
 
 fn main() -> std::io::Result<()> {
+    let settings = read_machine_settings();
     caffeinate();
 
     let net: Arc<Mutex<NetRates>> = Arc::default();
@@ -51,13 +78,15 @@ fn main() -> std::io::Result<()> {
     let dirs: Arc<Mutex<DirUsage>> = Arc::default();
     {
         let dirs = dirs.clone();
-        std::thread::spawn(move || du_loop(&dirs));
+        let root = home_path(&settings.project_root);
+        std::thread::spawn(move || du_loop(&dirs, &root));
     }
 
     let sessions: Arc<Mutex<Sessions>> = Arc::default();
-    {
+    if sessions_configured(&settings) {
         let sessions = sessions.clone();
-        std::thread::spawn(move || session_loop(&sessions));
+        let logs_glob = settings.session_logs_glob.clone();
+        std::thread::spawn(move || session_loop(&sessions, &logs_glob));
     }
 
     let mut sys = System::new_all();
@@ -65,41 +94,96 @@ fn main() -> std::io::Result<()> {
     let mut last = Instant::now() - Duration::from_secs(1);
     let start = Instant::now();
 
-    ratatui::run(|terminal| loop {
-        if last.elapsed() >= Duration::from_millis(1000) {
-            sys.refresh_cpu_all();
-            sys.refresh_memory();
-            sys.refresh_processes(ProcessesToUpdate::All, true);
-            disks.refresh(true);
-            last = Instant::now();
-        }
-        let rates = net.lock().unwrap().clone();
-        let dirs = dirs.lock().unwrap().clone();
-        let sessions = sessions.lock().unwrap();
-        let tick = (start.elapsed().as_millis() / FRAME_MS) as usize;
-        terminal.draw(|f| draw(f, &sys, &disks, &rates, &dirs, &sessions, tick))?;
-        if event::poll(Duration::from_millis(250))? {
-            if let Event::Key(k) = event::read()? {
-                if k.kind == KeyEventKind::Press
-                    && matches!(k.code, KeyCode::Char('q') | KeyCode::Esc)
-                {
-                    break Ok(());
-                }
+    ratatui::run(|terminal| {
+        loop {
+            if last.elapsed() >= Duration::from_millis(1000) {
+                sys.refresh_cpu_all();
+                sys.refresh_memory();
+                sys.refresh_processes(ProcessesToUpdate::All, true);
+                disks.refresh(true);
+                last = Instant::now();
+            }
+            let rates = lock(&net).clone();
+            let dirs = lock(&dirs).clone();
+            let sessions = lock(&sessions);
+            let tick = (start.elapsed().as_millis() / FRAME_MS) as usize;
+            terminal.draw(|f| draw(f, &settings, &sys, &disks, &rates, &dirs, &sessions, tick))?;
+            drop(sessions);
+            if event::poll(Duration::from_millis(250))?
+                && let Event::Key(key) = event::read()?
+                && key.kind == KeyEventKind::Press
+                && matches!(key.code, KeyCode::Char('q') | KeyCode::Esc)
+            {
+                break Ok(());
             }
         }
     })
 }
 
+/// A worker that panicked mid-write leaves its last value, which is still worth drawing.
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn home_path(relative: &str) -> String {
+    format!(
+        "{}/{relative}",
+        std::env::var("HOME").unwrap_or_else(|_| "/".into())
+    )
+}
+
 /// macOS: hold the machine (and display) awake for as long as we run. `-w <pid>` makes
 /// caffeinate exit with us, so there is nothing to clean up.
 fn caffeinate() {
-    let ok = Command::new("caffeinate")
+    let started = Command::new("caffeinate")
         .args(["-dimsu", "-w", &std::process::id().to_string()])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
         .is_ok();
-    let _ = AWAKE.set(ok);
+    let _ = AWAKE.set(started);
+}
+
+// ---------- machine settings (`~/context/machine.env`) ----------
+
+fn read_machine_settings() -> MachineSettings {
+    let raw = std::fs::read_to_string(home_path("context/machine.env")).unwrap_or_default();
+    let settings = parse_machine_settings(&raw);
+    MachineSettings {
+        session_logs_glob: setting_or(&settings, "SESSION_LOGS_GLOB", ""),
+        ai_process_keywords: setting_or(&settings, "AI_PROCESS_KEYWORDS", "")
+            .split_whitespace()
+            .map(str::to_lowercase)
+            .collect(),
+        project_root: setting_or(&settings, "PROJECT_ROOT", "code"),
+    }
+}
+
+/// The file is bash; only `NAME="value"` and `NAME='value'` lines are taken, everything
+/// else (comments, arrays, bare values) is skipped.
+fn parse_machine_settings(raw: &str) -> HashMap<String, String> {
+    raw.lines()
+        .filter_map(|line| {
+            let (name, quoted) = line.trim().split_once('=')?;
+            let is_name = !name.is_empty()
+                && name
+                    .chars()
+                    .all(|character| character.is_ascii_alphanumeric() || character == '_');
+            let quote = quoted
+                .chars()
+                .next()
+                .filter(|first| *first == '"' || *first == '\'')?;
+            let value = quoted.strip_prefix(quote)?.strip_suffix(quote)?;
+            is_name.then(|| (name.to_string(), value.to_string()))
+        })
+        .collect()
+}
+
+fn setting_or(settings: &HashMap<String, String>, name: &str, default: &str) -> String {
+    settings
+        .get(name)
+        .cloned()
+        .unwrap_or_else(|| default.to_string())
 }
 
 // ---------- network sampling (macOS `nettop`) ----------
@@ -113,18 +197,18 @@ fn net_loop(shared: &Mutex<NetRates>) {
         if !prev.is_empty() && !sample.is_empty() {
             let rates = sample
                 .iter()
-                .filter_map(|(pid, (bi, bo))| {
-                    let (pi, po) = prev.get(pid)?;
+                .filter_map(|(pid, (bytes_in, bytes_out))| {
+                    let (previous_in, previous_out) = prev.get(pid)?;
                     Some((
                         *pid,
                         (
-                            bi.saturating_sub(*pi) as f64 / dt,
-                            bo.saturating_sub(*po) as f64 / dt,
+                            bytes_in.saturating_sub(*previous_in) as f64 / dt,
+                            bytes_out.saturating_sub(*previous_out) as f64 / dt,
                         ),
                     ))
                 })
                 .collect();
-            *shared.lock().unwrap() = rates;
+            *lock(shared) = rates;
         }
         if !sample.is_empty() {
             prev = sample;
@@ -150,30 +234,34 @@ fn parse_nettop(s: &str) -> HashMap<u32, (u64, u64)> {
         .filter_map(|l| {
             let mut f = l.split(',');
             let pid = f.next()?.rsplit('.').next()?.parse().ok()?;
-            let (bi, bo) = (f.next()?.trim().parse().ok()?, f.next()?.trim().parse().ok()?);
+            let (bi, bo) = (
+                f.next()?.trim().parse().ok()?,
+                f.next()?.trim().parse().ok()?,
+            );
             Some((pid, (bi, bo)))
         })
         .collect()
 }
 
-// ---------- claude sessions (transcripts under ~/.claude/projects) ----------
+// ---------- agent sessions (`SESSION_LOGS_GLOB`) ----------
 
-/// Transcripts are multi-MB JSONL; python already ships on this box (the statusline
-/// runs on it) so let it do the parsing rather than growing a JSON dep here.
-const SESSION_SCAN: &str = r"
-import json, glob, os, time
+/// Claude Code's session logs: one JSON object per line, each carrying `cwd`. The first
+/// `type: "user"` line holds the prompt (`message.content` is a string or a list of
+/// blocks); the last `type: "assistant"` line's `message.usage` holds the context size.
+/// Logs run to many MB, so only the head and the last 64 KB are read.
+const SESSION_READER_PY: &str = r"
+import json, os, sys, time
 now = time.time()
-for f in glob.glob(os.path.expanduser('~/.claude/projects/*/*.jsonl')):
+for path in sys.argv[1:]:
     try:
-        age = now - os.path.getmtime(f)
-        size = os.path.getsize(f)
+        age = now - os.path.getmtime(path)
+        size = os.path.getsize(path)
+        fh = open(path, errors='replace')
     except OSError:
         continue
-    if age > 1800:
-        continue
-    with open(f, errors='replace') as fh:
-        label = ''
-        for _ in range(40):                      # the ask is near the top of the file
+    with fh:
+        label, cwd = '', ''
+        for _ in range(40):
             line = fh.readline()
             if not line:
                 break
@@ -181,83 +269,120 @@ for f in glob.glob(os.path.expanduser('~/.claude/projects/*/*.jsonl')):
                 d = json.loads(line)
             except ValueError:
                 continue
+            cwd = cwd or d.get('cwd') or ''
             if d.get('type') != 'user':
                 continue
             c = (d.get('message') or {}).get('content')
             t = c if isinstance(c, str) else ' '.join(
-                x.get('text', '') for x in c or [] if isinstance(x, dict))
+                x.get('text', '') for x in c or [] if isinstance(x, dict) and x.get('type') == 'text')
             t = ' '.join(t.split())
-            if t and not t.startswith('<'):      # skip slash-command wrappers
+            if t and not t.startswith('<'):          # skip injected wrappers like <command-name>
                 label = t[:150]
                 break
-        fh.seek(max(0, size - 65536))            # context size lives in the last reply
+        ctx = 0
+        fh.seek(max(0, size - 65536))
         for line in reversed(fh.read().splitlines()[1:]):
             try:
                 d = json.loads(line)
             except ValueError:
                 continue
+            if d.get('type') != 'assistant':
+                continue
             u = (d.get('message') or {}).get('usage')
             if not u:
                 continue
-            u = (u.get('iterations') or [u])[-1]     # last pass = context as it stands
-            ctx = sum(u.get(k, 0) or 0 for k in
+            ctx = sum(u.get(k) or 0 for k in
                       ('input_tokens', 'cache_creation_input_tokens', 'cache_read_input_tokens'))
-            print('\t'.join(str(x) for x in (int(age), ctx, d.get('cwd', ''), label)))
+            cwd = d.get('cwd') or cwd
             break
+    print('\t'.join(str(x).replace('\t', ' ') for x in (int(age), ctx, cwd, label)))
 ";
 
-fn session_loop(shared: &Mutex<Sessions>) {
+/// std has no glob, so python3's recursive one expands `SESSION_LOGS_GLOB` under `$HOME`.
+const GLOB_EXPANDER_PY: &str = r"
+import glob, os, sys
+for path in glob.glob(os.path.join(os.path.expanduser('~'), sys.argv[1]), recursive=True):
+    print(path)
+";
+
+#[allow(clippy::const_is_empty)]
+fn sessions_configured(settings: &MachineSettings) -> bool {
+    !settings.session_logs_glob.is_empty() && !SESSION_READER_PY.trim().is_empty()
+}
+
+fn session_loop(shared: &Mutex<Sessions>, logs_glob: &str) {
     loop {
-        if let Ok(o) = Command::new("python3").args(["-c", SESSION_SCAN]).output() {
-            *shared.lock().unwrap() = parse_sessions(&String::from_utf8_lossy(&o.stdout));
+        let live_logs = live_session_logs(logs_glob);
+        if live_logs.is_empty() {
+            lock(shared).clear();
+        } else if let Ok(output) = Command::new("python3")
+            .args(["-c", SESSION_READER_PY])
+            .args(&live_logs)
+            .output()
+        {
+            *lock(shared) = parse_sessions(&String::from_utf8_lossy(&output.stdout));
         }
         std::thread::sleep(Duration::from_secs(15));
     }
 }
 
+fn live_session_logs(logs_glob: &str) -> Vec<String> {
+    let Ok(output) = Command::new("python3")
+        .args(["-c", GLOB_EXPANDER_PY, logs_glob])
+        .output()
+    else {
+        return Vec::new();
+    };
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter(|path| {
+            std::fs::metadata(path)
+                .and_then(|metadata| metadata.modified())
+                .ok()
+                .and_then(|modified| modified.elapsed().ok())
+                .is_some_and(|age| age.as_secs() <= SESSION_WINDOW_SECS)
+        })
+        .map(str::to_string)
+        .collect()
+}
+
 /// One row per session: `<age secs>\t<context tokens>\t<cwd>\t<what they asked for>`
 fn parse_sessions(out: &str) -> Sessions {
-    let mut v: Sessions = out
+    let mut sessions: Sessions = out
         .lines()
-        .filter_map(|l| {
-            let f: Vec<&str> = l.split('\t').collect();
-            if f.len() < 4 {
-                return None;
+        .filter_map(|line| {
+            let fields: Vec<&str> = line.split('\t').collect();
+            match fields.as_slice() {
+                [age, tokens, cwd, label, ..] => Some(Session {
+                    age: age.parse().ok()?,
+                    tokens: tokens.parse().ok()?,
+                    cwd: cwd.to_string(),
+                    label: label.to_string(),
+                }),
+                _ => None,
             }
-            Some(Session {
-                age: f[0].parse().ok()?,
-                tokens: f[1].parse().ok()?,
-                cwd: f[2].to_string(),
-                label: f[3].to_string(),
-            })
         })
         .collect();
-    v.sort_by_key(|s| s.age);
-    v
+    sessions.sort_by_key(|session| session.age);
+    sessions
 }
 
 // ---------- project disk usage (`du`) ----------
 
-/// Only this tree is scanned, and only whole projects inside it.
-const PROJECT_ROOT: &str = "Documents/Lhava";
 /// Telltale signs of a project root.
-const MARKERS: [&str; 4] = [".git", "context", "docs", "CLAUDE.md"];
+const MARKERS: [&str; 4] = [".git", "context", "docs", "AGENTS.md"];
 
 // ponytail: re-walk + `du -sk` every 30 min, no incremental watching. A cold scan of
 // ~26 projects (~500G, Rust target dirs) takes ~2.5 min, so don't shorten this without
 // swapping in fsevents or skipping build dirs.
-fn du_loop(shared: &Mutex<DirUsage>) {
-    let root = format!(
-        "{}/{PROJECT_ROOT}",
-        std::env::var("HOME").unwrap_or_else(|_| "/".into())
-    );
+fn du_loop(shared: &Mutex<DirUsage>, root: &str) {
     loop {
         let mut projects = Vec::new();
-        find_projects(Path::new(&root), 0, &mut projects);
-        let mut v = du_sizes(&projects, &root);
-        v.sort_by_key(|(_, b)| std::cmp::Reverse(*b));
-        if !v.is_empty() {
-            *shared.lock().unwrap() = v;
+        find_projects(Path::new(root), 0, &mut projects);
+        let mut sizes = du_sizes(&projects, root);
+        sizes.sort_by_key(|(_, size)| std::cmp::Reverse(*size));
+        if !sizes.is_empty() {
+            *lock(shared) = sizes;
         }
         std::thread::sleep(Duration::from_secs(1800));
     }
@@ -314,8 +439,10 @@ fn parse_du(s: &str, root: &str) -> DirUsage {
 
 // ---------- rendering ----------
 
+#[allow(clippy::too_many_arguments)]
 fn draw(
     f: &mut Frame,
+    settings: &MachineSettings,
     sys: &System,
     disks: &Disks,
     rates: &NetRates,
@@ -323,9 +450,12 @@ fn draw(
     sessions: &Sessions,
     tick: usize,
 ) {
-    let [body, bottom, footer] =
-        Layout::vertical([Constraint::Min(0), Constraint::Length(10), Constraint::Length(1)])
-            .areas(f.area());
+    let [body, bottom, footer] = Layout::vertical([
+        Constraint::Min(0),
+        Constraint::Length(10),
+        Constraint::Length(1),
+    ])
+    .areas(f.area());
     let [left, right] = Layout::horizontal([Constraint::Percentage(50); 2]).areas(body);
     let cores = sys.cpus().len() as u16;
     let [cpu, mem, memtop] = Layout::vertical([
@@ -335,8 +465,7 @@ fn draw(
     ])
     .areas(left);
     let [sess, net] = Layout::vertical([Constraint::Percentage(50); 2]).areas(right);
-    let [storage, hogs, claude] =
-        Layout::horizontal([Constraint::Ratio(1, 3); 3]).areas(bottom);
+    let [storage, hogs, usage] = Layout::horizontal([Constraint::Ratio(1, 3); 3]).areas(bottom);
     let [hint, clock] =
         Layout::horizontal([Constraint::Min(0), Constraint::Length(21)]).areas(footer);
 
@@ -344,10 +473,14 @@ fn draw(
     draw_mem(f, mem, sys);
     draw_memtop(f, memtop, sys);
     draw_storage(f, storage, disks);
-    draw_hogs(f, hogs, dirs);
-    draw_sessions(f, sess, sessions);
-    draw_net(f, net, sys, rates);
-    draw_claude(f, claude);
+    draw_hogs(f, hogs, dirs, &settings.project_root);
+    if sessions_configured(settings) {
+        draw_sessions(f, sess, sessions);
+    } else {
+        draw_message(f, sess, " AGENT SESSIONS ", "no session logs configured");
+    }
+    draw_net(f, net, sys, rates, &settings.ai_process_keywords);
+    draw_usage(f, usage);
 
     let awake = if *AWAKE.get().unwrap_or(&false) {
         format!(" · ☕ awake {}", dur(tick as u64 * FRAME_MS as u64 / 1000))
@@ -369,42 +502,38 @@ fn draw(
     );
 }
 
-/// Claude Code plan usage, as cached by the statusline hook.
-fn draw_claude(f: &mut Frame, area: Rect) {
-    let u = claude_usage();
-    let age = u.as_ref().map_or(0, |u| epoch() - u.ts);
+/// Plan usage, as cached by the statusline.
+fn draw_usage(f: &mut Frame, area: Rect) {
+    let usage = cached_usage();
+    let age = usage.as_ref().map_or(0, |usage| epoch() - usage.epoch);
     let title = if age > 300 {
-        format!(" CLAUDE  (stale {}m) ", age / 60)
+        format!(" AGENT USAGE  (stale {}m) ", age / 60)
     } else {
-        " CLAUDE ".to_string()
+        " AGENT USAGE ".to_string()
+    };
+    let Some(usage) = usage else {
+        let why = if Path::new(&usage_path()).exists() {
+            "usage row unreadable - statusline format changed?"
+        } else {
+            "no usage cached - needs the statusline in a live session"
+        };
+        draw_message(f, area, &title, why);
+        return;
     };
     let block = Block::default().borders(Borders::ALL).title(title);
     let inner = block.inner(area);
     f.render_widget(block, area);
 
-    let Some(u) = u else {
-        let cached = usage_path().is_some_and(|p| Path::new(&p).exists());
-        let why = if cached {
-            "usage row unreadable \u{2014} statusline format changed?"
-        } else {
-            "no usage cached \u{2014} needs a live Claude session"
-        };
-        f.render_widget(Paragraph::new(why.dark_gray()), inner);
+    let [five_hour, seven_day, _, pace] = Layout::vertical([Constraint::Length(1); 4]).areas(inner);
+    f.render_widget(window_gauge("5h", &usage.five_hour), five_hour);
+    f.render_widget(window_gauge("7d", &usage.seven_day), seven_day);
+
+    let Some(pace_percent) = usage.pace else {
+        f.render_widget(Paragraph::new("pace --"), pace);
         return;
     };
-
-    let [five, seven, _, pace] = Layout::vertical([Constraint::Length(1); 4]).areas(inner);
-    f.render_widget(
-        gauge(u.five.0, &format!("5h  {:.0}%   \u{21ba}{}", u.five.0, u.five.1)),
-        five,
-    );
-    f.render_widget(
-        gauge(u.seven.0, &format!("7d  {:.0}%   \u{21ba}{}", u.seven.0, u.seven.1)),
-        seven,
-    );
-
     // Ahead of the even-burn line is slack, behind it is a bonfire.
-    let (mood, color) = match u.pace {
+    let (mood, color) = match pace_percent {
         p if p >= 5 => ("\u{1f634} coasting", Color::Green),
         p if p > -5 => ("\u{1f44c} on pace", Color::Green),
         p if p > -15 => ("\u{1f525} burning fast", Color::Yellow),
@@ -413,10 +542,32 @@ fn draw_claude(f: &mut Frame, area: Rect) {
     f.render_widget(
         Paragraph::new(Line::from(vec![
             Span::raw("pace "),
-            Span::styled(format!("{:+}%", u.pace), Style::default().fg(color)),
+            Span::styled(format!("{pace_percent:+}%"), Style::default().fg(color)),
             Span::raw(format!("  {mood}")),
         ])),
         pace,
+    );
+}
+
+fn window_gauge<'a>(name: &str, window: &Window) -> Gauge<'a> {
+    let Some(percent) = window.percent else {
+        return gauge(0.0, &format!("{name}  --"));
+    };
+    let reset = window
+        .reset
+        .as_ref()
+        .map_or(String::new(), |reset| format!("   \u{21ba}{reset}"));
+    gauge(percent, &format!("{name}  {percent:.0}%{reset}"))
+}
+
+fn draw_message(f: &mut Frame, area: Rect, title: &str, message: &str) {
+    f.render_widget(
+        Paragraph::new(message.to_string().dark_gray()).block(
+            Block::default()
+                .borders(Borders::ALL)
+                .title(title.to_string()),
+        ),
+        area,
     );
 }
 
@@ -510,10 +661,10 @@ fn draw_memtop(f: &mut Frame, area: Rect, sys: &System) {
     f.render_widget(Paragraph::new(lines), inner);
 }
 
-fn draw_hogs(f: &mut Frame, area: Rect, dirs: &DirUsage) {
+fn draw_hogs(f: &mut Frame, area: Rect, dirs: &DirUsage, project_root: &str) {
     let block = Block::default()
         .borders(Borders::ALL)
-        .title(" DISK BY PROJECT  (~/Documents/Lhava) ");
+        .title(format!(" DISK BY PROJECT  (~/{project_root}) "));
     let inner = block.inner(area);
     f.render_widget(block, area);
     let Some((_, biggest)) = dirs.first() else {
@@ -547,10 +698,15 @@ fn draw_storage(f: &mut Frame, area: Rect, disks: &Disks) {
             continue;
         }
         seen.push(d.mount_point().to_owned());
-        let used = d.total_space() - d.available_space();
+        let used = d.total_space().saturating_sub(d.available_space());
         let label = format!(
             "{:<22} {} / {}",
-            d.mount_point().display().to_string().chars().take(22).collect::<String>(),
+            d.mount_point()
+                .display()
+                .to_string()
+                .chars()
+                .take(22)
+                .collect::<String>(),
             bytes(used),
             bytes(d.total_space())
         );
@@ -571,7 +727,7 @@ fn draw_sessions(f: &mut Frame, area: Rect, sessions: &Sessions) {
             Cell::from(s.label.clone()),
         ])
     });
-    let title = format!(" CLAUDE SESSIONS  {} active (30m) ", sessions.len());
+    let title = format!(" AGENT SESSIONS  {} active (30m) ", sessions.len());
     f.render_widget(
         Table::new(
             rows,
@@ -583,30 +739,39 @@ fn draw_sessions(f: &mut Frame, area: Rect, sessions: &Sessions) {
             ],
         )
         .header(
-            Row::new(["WHERE", "CTX", "AGE", "WORKING ON"])
-                .style(Style::default().add_modifier(Modifier::BOLD).fg(Color::Cyan)),
+            Row::new(["WHERE", "CTX", "AGE", "WORKING ON"]).style(
+                Style::default()
+                    .add_modifier(Modifier::BOLD)
+                    .fg(Color::Cyan),
+            ),
         )
         .block(Block::default().borders(Borders::ALL).title(title)),
         area,
     );
 }
 
-fn draw_net(f: &mut Frame, area: Rect, sys: &System, rates: &NetRates) {
+fn draw_net(f: &mut Frame, area: Rect, sys: &System, rates: &NetRates, ai_keywords: &[String]) {
     let mut procs: Vec<_> = sys
         .processes()
         .values()
         .map(|p| (p, rate_of(rates, p.pid())))
         .filter(|(_, (i, o))| i + o > 512.0)
         .collect();
-    procs.sort_by(|a, b| (b.1 .0 + b.1 .1).total_cmp(&(a.1 .0 + a.1 .1)));
+    procs.sort_by(|a, b| (b.1.0 + b.1.1).total_cmp(&(a.1.0 + a.1.1)));
 
-    let (ti, to) = rates.values().fold((0.0, 0.0), |a, r| (a.0 + r.0, a.1 + r.1));
+    let (ti, to) = rates
+        .values()
+        .fold((0.0, 0.0), |a, r| (a.0 + r.0, a.1 + r.1));
     let title = format!(" NETWORK  ↓{}  ↑{} ", rate(ti), rate(to));
 
     let rows = procs.iter().map(|(p, (i, o))| {
         let name = Cell::from(name_of(p));
         Row::new(vec![
-            if is_ai(p) { name.magenta() } else { name },
+            if is_ai(p, ai_keywords) {
+                name.magenta()
+            } else {
+                name
+            },
             Cell::from(p.pid().to_string()),
             Cell::from(format!("{:.1}", p.cpu_usage())),
             Cell::from(bytes(p.memory())),
@@ -630,30 +795,42 @@ fn proc_table<'a>(rows: impl IntoIterator<Item = Row<'a>>, title: &'a str) -> Ta
         ],
     )
     .header(
-        Row::new(["PROCESS", "PID", "CPU%", "MEM", "NET IN", "NET OUT"])
-            .style(Style::default().add_modifier(Modifier::BOLD).fg(Color::Cyan)),
+        Row::new(["PROCESS", "PID", "CPU%", "MEM", "NET IN", "NET OUT"]).style(
+            Style::default()
+                .add_modifier(Modifier::BOLD)
+                .fg(Color::Cyan),
+        ),
     )
-    .block(Block::default().borders(Borders::ALL).title(title.to_string()))
+    .block(
+        Block::default()
+            .borders(Borders::ALL)
+            .title(title.to_string()),
+    )
 }
 
 // ---------- helpers ----------
 
-fn is_ai(p: &sysinfo::Process) -> bool {
+fn is_ai(p: &sysinfo::Process, ai_keywords: &[String]) -> bool {
     let name = p.name().to_string_lossy().to_lowercase();
     let mut hay = name.clone();
     if let Some(e) = p.exe() {
         hay.push_str(&e.to_string_lossy().to_lowercase());
     }
     // argv only for interpreters/launchers, else every shell run from an AI dir matches
-    if ["python", "node", "bun", "deno", "uv", "ruby", "java", "electron"]
+    if INTERPRETERS
         .iter()
-        .any(|i| name.contains(i))
+        .any(|interpreter| name.contains(interpreter))
     {
         for a in p.cmd().iter().take(6) {
             hay.push_str(&a.to_string_lossy().to_lowercase());
         }
     }
-    AI_HINTS.iter().any(|h| hay.contains(h))
+    BUILT_IN_AI_KEYWORDS
+        .iter()
+        .any(|keyword| hay.contains(keyword))
+        || ai_keywords
+            .iter()
+            .any(|keyword| hay.contains(keyword.as_str()))
 }
 
 fn name_of(p: &sysinfo::Process) -> String {
@@ -700,53 +877,78 @@ fn bounce(tick: usize) -> String {
     format!("[{}●{}]", " ".repeat(pos), " ".repeat(TRACK - 1 - pos))
 }
 
-#[derive(Clone)]
-struct Usage {
-    ts: i64,
-    five: (f32, String),  // (used %, resets in)
-    seven: (f32, String),
-    pace: i32,
+/// One plan window; a blank cache field reads as missing.
+#[derive(Clone, Debug, PartialEq)]
+struct Window {
+    percent: Option<f32>,
+    reset: Option<String>,
 }
 
-/// The statusline rewrites the row on its own schedule and occasionally emits one with
-/// fields missing, so poll every 10s and keep the last good row until a new one parses.
-fn claude_usage() -> Option<Usage> {
+#[derive(Clone, Debug, PartialEq)]
+struct Usage {
+    epoch: i64,
+    five_hour: Window,
+    seven_day: Window,
+    pace: Option<i32>,
+}
+
+/// The statusline rewrites the row on its own schedule, so poll every 10s and keep the
+/// last good row until a new one parses.
+fn cached_usage() -> Option<Usage> {
     static LAST: Mutex<(i64, Option<Usage>)> = Mutex::new((0, None));
     let now = epoch();
-    let mut last = LAST.lock().unwrap();
+    let mut last = lock(&LAST);
     if now - last.0 >= 10 {
         last.0 = now;
-        if let Some(u) = read_usage() {
-            last.1 = Some(u);
+        if let Some(usage) = std::fs::read_to_string(usage_path())
+            .ok()
+            .as_deref()
+            .and_then(parse_usage)
+        {
+            last.1 = Some(usage);
         }
     }
     last.1.clone()
 }
 
-fn read_usage() -> Option<Usage> {
-    parse_usage(&std::fs::read_to_string(usage_path()?).ok()?)
+fn usage_path() -> String {
+    home_path("context/cache/usage.txt")
 }
 
-fn usage_path() -> Option<String> {
-    Some(format!(
-        "{}/.claude/statusline/usage.txt",
-        std::env::var("HOME").ok()?
-    ))
-}
-
-/// One row written by the statusline hook:
-/// `<epoch>\t<5h %>\t<5h reset>\t<7d %>\t<7d reset>\t<pace>`
+/// One row written by the statusline:
+/// `<epoch>\t<5h %>\t<5h reset>\t<7d %>\t<7d reset>\t<pace>`. Only the line end is
+/// trimmed - trailing tabs are blank fields, not whitespace.
 fn parse_usage(raw: &str) -> Option<Usage> {
-    let f: Vec<&str> = raw.trim_end().split('\t').collect();
-    if f.len() < 6 {
+    let fields: Vec<&str> = raw.trim_end_matches(['\n', '\r']).split('\t').collect();
+    let [
+        epoch,
+        five_percent,
+        five_reset,
+        seven_percent,
+        seven_reset,
+        pace,
+        ..,
+    ] = fields.as_slice()
+    else {
         return None;
-    }
+    };
     Some(Usage {
-        ts: f[0].parse().ok()?,
-        five: (f[1].parse().ok()?, f[2].to_string()),
-        seven: (f[3].parse().ok()?, f[4].to_string()),
-        pace: f[5].parse().ok()?,
+        epoch: epoch.parse().ok()?,
+        five_hour: Window {
+            percent: optional_field(five_percent),
+            reset: optional_field(five_reset),
+        },
+        seven_day: Window {
+            percent: optional_field(seven_percent),
+            reset: optional_field(seven_reset),
+        },
+        pace: optional_field(pace),
     })
+}
+
+/// Blank or unparseable reads as missing, so one bad field greys out one gauge, not the panel.
+fn optional_field<T: std::str::FromStr>(field: &str) -> Option<T> {
+    Some(field.trim()).filter(|trimmed| !trimmed.is_empty())?.parse().ok()
 }
 
 fn epoch() -> i64 {
@@ -812,7 +1014,11 @@ fn bytes(b: u64) -> String {
         v /= 1024.0;
         i += 1;
     }
-    if i == 0 { format!("{b}B") } else { format!("{v:.1}{}", U[i]) }
+    if i == 0 {
+        format!("{b}B")
+    } else {
+        format!("{v:.1}{}", U[i])
+    }
 }
 
 fn rate(bps: f64) -> String {
@@ -827,31 +1033,40 @@ fn rate(bps: f64) -> String {
 mod tests {
     use super::*;
 
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
     #[test]
-    fn parses_nettop_and_formats() {
-        let s = ",bytes_in,bytes_out,\nGoogle Chrome H.1804,34156099,1198683,\nbogus line\n";
-        let m = parse_nettop(s);
-        assert_eq!(m.len(), 1);
-        assert_eq!(m[&1804], (34156099, 1198683));
-        assert_eq!(bytes(2048), "2.0K");
-        assert_eq!(rate(0.4), "-");
-        assert_eq!(bar(50.0, 4), "██··");
-        assert_eq!(pct(1, 4), 25.0);
+    fn parses_nettop_and_skips_header_and_junk() {
+        let sample = ",bytes_in,bytes_out,\nGoogle Chrome H.1804,34156099,1198683,\nbogus line\n";
+        let rates = parse_nettop(sample);
+        assert_eq!(rates.len(), 1);
+        assert_eq!(rates.get(&1804), Some(&(34156099, 1198683)));
     }
 
     #[test]
-    fn parses_du_and_clock() {
-        let d = parse_du("48\t/home/me/Tickets/Babylon\n4096\t/home/me/clockwork\nbogus\n", "/home/me");
+    fn parses_du_relative_to_root() {
+        let rows = parse_du(
+            "48\t/home/me/Tickets/Babylon\n4096\t/home/me/clockwork\nbogus\n",
+            "/home/me",
+        );
         assert_eq!(
-            d,
+            rows,
             vec![
                 ("Tickets/Babylon".to_string(), 48 * 1024),
                 ("clockwork".to_string(), 4096 * 1024),
             ]
         );
+    }
+
+    #[test]
+    fn parses_timezone_offset() {
         assert_eq!(parse_tz("-0530"), Some(-19_800));
         assert_eq!(parse_tz("+0200"), Some(7_200));
         assert_eq!(parse_tz("nope"), None);
+    }
+
+    #[test]
+    fn clock_wraps_past_midnight() {
         assert_eq!(clock_str(0), "00:00:00");
         assert_eq!(clock_str(-1), "23:59:59");
         assert_eq!(clock_str(86_399 + 86_400), "23:59:59");
@@ -863,42 +1078,142 @@ mod tests {
         assert_eq!(bounce(7), "[       ●]");
         assert_eq!(bounce(13), "[ ●      ]");
         assert_eq!(bounce(14), bounce(0));
-        assert!((0..40).all(|t| bounce(t).chars().count() == TRACK + 2));
+        assert!((0..40).all(|tick| bounce(tick).chars().count() == TRACK + 2));
     }
 
     #[test]
-    fn finds_projects_but_not_their_insides() {
-        let root = std::env::temp_dir().join("monitor-proj-test");
+    fn finds_projects_but_not_their_insides() -> TestResult {
+        let root =
+            std::env::temp_dir().join(format!("monitor-project-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(root.join("Tickets/Babylon/docs")).unwrap();
-        std::fs::create_dir_all(root.join("Tickets/Babylon/context")).unwrap();
-        std::fs::create_dir_all(root.join("Notes/system-tui/.git")).unwrap();
-        std::fs::create_dir_all(root.join("Notes/empty-container/sub")).unwrap();
+        std::fs::create_dir_all(root.join("Tickets/Babylon/docs"))?;
+        std::fs::create_dir_all(root.join("Tickets/Babylon/context"))?;
+        std::fs::create_dir_all(root.join("Notes/system-tui/.git"))?;
+        std::fs::create_dir_all(root.join("Notes/empty-container/sub"))?;
+        std::fs::create_dir_all(root.join("Notes/agent-notes"))?;
+        std::fs::write(root.join("Notes/agent-notes/AGENTS.md"), "")?;
+        std::fs::create_dir_all(root.join(".hidden/.git"))?;
 
         let mut found = Vec::new();
         find_projects(&root, 0, &mut found);
-        let mut labels: Vec<String> = found
+        let mut labels = found
             .iter()
-            .map(|p| p.strip_prefix(&root).unwrap().display().to_string())
-            .collect();
+            .map(|path| {
+                path.strip_prefix(&root)
+                    .map(|relative| relative.display().to_string())
+            })
+            .collect::<Result<Vec<String>, _>>()?;
         labels.sort();
-        assert_eq!(labels, ["Notes/system-tui", "Tickets/Babylon"]);
-        let u = parse_usage("100\t27\t1h31m\t18\t6d5h\t-7\n").unwrap();
-        assert_eq!((u.ts, u.five.0, u.seven.1.as_str(), u.pace), (100, 27.0, "6d5h", -7));
-        assert!(parse_usage("100\t27\t1h31m\n").is_none());
-        assert!(parse_usage("100\t\t\t\t\t\n").is_none());
+        std::fs::remove_dir_all(&root)?;
+        assert_eq!(
+            labels,
+            ["Notes/agent-notes", "Notes/system-tui", "Tickets/Babylon"]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn usage_row_with_six_fields_parses() {
+        let usage = parse_usage("100\t27\t1h31m\t18\t6d5h\t-7\n");
+        assert_eq!(
+            usage,
+            Some(Usage {
+                epoch: 100,
+                five_hour: Window {
+                    percent: Some(27.0),
+                    reset: Some("1h31m".to_string())
+                },
+                seven_day: Window {
+                    percent: Some(18.0),
+                    reset: Some("6d5h".to_string())
+                },
+                pace: Some(-7),
+            })
+        );
+    }
+
+    #[test]
+    fn usage_row_blank_fields_read_as_missing() {
+        let usage = parse_usage("100\t\t\t18\t6d5h\t\n");
+        assert_eq!(
+            usage,
+            Some(Usage {
+                epoch: 100,
+                five_hour: Window {
+                    percent: None,
+                    reset: None
+                },
+                seven_day: Window {
+                    percent: Some(18.0),
+                    reset: Some("6d5h".to_string())
+                },
+                pace: None,
+            })
+        );
+    }
+
+    #[test]
+    fn usage_row_short_or_bad_epoch_rejected() {
+        assert_eq!(parse_usage("100\t27\t1h31m\n"), None);
+        assert_eq!(parse_usage("soon\t27\t1h31m\t18\t6d5h\t-7\n"), None);
+        assert_eq!(parse_usage("\t27\t1h31m\t18\t6d5h\t-7\n"), None);
+    }
+
+    #[test]
+    fn machine_settings_read_quoted_lines_only() {
+        let settings = parse_machine_settings(
+            "# a comment\nPROJECT_ROOT='src'\nSESSION_LOGS_GLOB=\".claude/projects/*/*.jsonl\"\nAGENT_COMMAND=(claude)\n# AI_PROCESS_KEYWORDS='nope'\nBARE=value\n",
+        );
+        assert_eq!(
+            settings.get("PROJECT_ROOT").map(String::as_str),
+            Some("src")
+        );
+        assert_eq!(
+            settings.get("SESSION_LOGS_GLOB").map(String::as_str),
+            Some(".claude/projects/*/*.jsonl")
+        );
+        assert_eq!(settings.get("AGENT_COMMAND"), None);
+        assert_eq!(settings.get("AI_PROCESS_KEYWORDS"), None);
+        assert_eq!(settings.get("BARE"), None);
+        assert_eq!(setting_or(&settings, "PROJECT_ROOT", "code"), "src");
+        assert_eq!(setting_or(&settings, "MISSING", "code"), "code");
+    }
+
+    #[test]
+    fn session_rows_drop_short_and_unparseable() {
+        let sessions = parse_sessions(
+            "90\t149032\t/a/system-tui\tadd a clock\nshort\nlate\t5\t/a/b\tlabel\n30\tmany\t/a/b\tlabel\n10\t5\t/a/fresh\t\n",
+        );
+        let summary: Vec<(i64, u64, &str, &str)> = sessions
+            .iter()
+            .map(|session| {
+                (
+                    session.age,
+                    session.tokens,
+                    session.cwd.as_str(),
+                    session.label.as_str(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                (10, 5, "/a/fresh", ""),
+                (90, 149_032, "/a/system-tui", "add a clock")
+            ]
+        );
+    }
+
+    #[test]
+    fn formats_bytes_rates_durations_and_tokens() {
+        assert_eq!([bytes(512), bytes(2048)], ["512B", "2.0K"]);
+        assert_eq!(rate(0.4), "-");
+        assert_eq!(bar(50.0, 4), "██··");
+        assert_eq!(pct(1, 4), 25.0);
         assert_eq!(
             [dur(9), dur(600), dur(4980), dur(180_000)],
             ["9s", "10m", "1h23m", "2d2h"]
         );
         assert_eq!([ktok(999), ktok(149_032)], ["999", "149k"]);
-        let s = parse_sessions("90\t149032\t/a/system-tui\tadd a clock\nshort\n");
-        assert_eq!(s.len(), 1);
-        assert_eq!(
-            (s[0].tokens, s[0].cwd.as_str(), s[0].label.as_str()),
-            (149_032, "/a/system-tui", "add a clock")
-        );
-        std::fs::remove_dir_all(&root).unwrap();
     }
 }
-
